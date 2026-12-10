@@ -3,7 +3,7 @@
 
 # webauthn
 
-`github.com/c2FmZQ/webauthn` is a general-purpose W3C WebAuthn library for Go Relying Parties (servers) and WebAssembly clients, along with OpenSSH FIDO2/WebAuthn security key (`sk-ecdsa-sha2-nistp256@openssh.com` and `webauthn-sk-ecdsa-sha2-nistp256@openssh.com`) support in `github.com/c2FmZQ/webauthn/ssh`.
+`github.com/c2FmZQ/webauthn` is a general-purpose W3C WebAuthn library for Go Relying Parties (servers) and WebAssembly clients, along with OpenSSH FIDO2/WebAuthn security key (`sk-ecdsa-sha2-nistp256@openssh.com`, `sk-ecdsa-sha2-nistp384@openssh.com`, `webauthn-sk-ecdsa-sha2-nistp256@openssh.com`, and `webauthn-sk-ecdsa-sha2-nistp384@openssh.com`) support in `github.com/c2FmZQ/webauthn/ssh`.
 
 ## Packages
 
@@ -24,14 +24,14 @@ Core WebAuthn types, CBOR/COSE key parsing, and ceremony verification:
   - `ParseAuthenticatorData`
   - `ParseCOSEKey`, `MarshalCOSEKey`, and `MarshalCOSEKeyWithAlg` (`AlgES256`, `AlgEdDSA`, `AlgES384`, `AlgES512`, `AlgPS256`, `AlgPS384`, `AlgPS512`, `AlgRS256`, `AlgRS384`, `AlgRS512`)
   - `VerifySignature`
-  - `RecoverPublicKey` (recovers an ECDSA P-256 public key from two WebAuthn assertions)
+  - `RecoverPublicKey` (recovers an ECDSA P-256 or P-384 public key from two WebAuthn assertions)
 - **Testing**: `FakeAuthenticator` (`NewFakeAuthenticator`) for testing registration and authentication ceremonies across all supported algorithms and attestation formats.
 - **Browser WebAssembly (`GOOS=js GOARCH=wasm`)**: `Create(*AttestationOptions)`, `Get(*AssertionOptions)`, `Origin()`, and `Hostname()` wrapping `navigator.credentials`.
 
 ### `github.com/c2FmZQ/webauthn/ssh`
 
-OpenSSH ECDSA P-256 security keys (`sk-ecdsa-sha2-nistp256@openssh.com`) and browser WebAuthn SSH signatures (`webauthn-sk-ecdsa-sha2-nistp256@openssh.com`) per OpenSSH `PROTOCOL.u2f`:
+OpenSSH ECDSA P-256 and P-384 security keys (`sk-ecdsa-sha2-nistp256@openssh.com`, `sk-ecdsa-sha2-nistp384@openssh.com`) and browser WebAuthn SSH signatures (`webauthn-sk-ecdsa-sha2-nistp256@openssh.com`, `webauthn-sk-ecdsa-sha2-nistp384@openssh.com`, and their `-cert-v01` variants) per OpenSSH `PROTOCOL.u2f`:
 
 - `Key` implementing `golang.org/x/crypto/ssh.PublicKey` (and `ssh.Signer` under `GOOS=js GOARCH=wasm`)
-- `NewKey`, `Unmarshal`, `UnmarshalPublic`, `(*Key).MarshalPrivate`, `(*Key).Verify`
+- `NewKey`, `Unmarshal`, `UnmarshalPublic`, `(*Key).SignatureFormat`, `(*Key).MarshalPrivate`, `(*Key).Verify`
 - `Create`, `Discover`, and `(*Key).Sign` under `GOOS=js GOARCH=wasm`

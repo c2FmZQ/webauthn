@@ -31,11 +31,13 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"testing"
@@ -877,24 +879,32 @@ func TestVerifyClientData(t *testing.T) {
 }
 
 func TestRecoverPublicKey(t *testing.T) {
-	curve := elliptic.P256()
+	for _, tc := range []struct {
+		name  string
+		curve elliptic.Curve
+	}{
+		{"P-256", elliptic.P256()},
+		{"P-384", elliptic.P384()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for iter := 0; iter < 50; iter++ {
+				priv, err := ecdsa.GenerateKey(tc.curve, rand.Reader)
+				if err != nil {
+					t.Fatalf("GenerateKey: %v", err)
+				}
 
-	for iter := 0; iter < 50; iter++ {
-		priv, err := ecdsa.GenerateKey(curve, rand.Reader)
-		if err != nil {
-			t.Fatalf("GenerateKey: %v", err)
-		}
+				ad1, cd1, sig1 := signAssertionForTest(t, priv, fmt.Sprintf("1-%d", iter))
+				ad2, cd2, sig2 := signAssertionForTest(t, priv, fmt.Sprintf("2-%d", iter))
 
-		ad1, cd1, sig1 := signAssertionForTest(t, priv, fmt.Sprintf("1-%d", iter))
-		ad2, cd2, sig2 := signAssertionForTest(t, priv, fmt.Sprintf("2-%d", iter))
-
-		pk, err := RecoverPublicKey(ad1, cd1, sig1, ad2, cd2, sig2)
-		if err != nil {
-			t.Fatalf("iteration %d: RecoverPublicKey failed: %v", iter, err)
-		}
-		if pk.X.Cmp(priv.PublicKey.X) != 0 || pk.Y.Cmp(priv.PublicKey.Y) != 0 {
-			t.Fatalf("iteration %d: recovered public key does not match", iter)
-		}
+				pk, err := RecoverPublicKey(ad1, cd1, sig1, ad2, cd2, sig2)
+				if err != nil {
+					t.Fatalf("iteration %d: RecoverPublicKey failed: %v", iter, err)
+				}
+				if pk.Curve != tc.curve || pk.X.Cmp(priv.PublicKey.X) != 0 || pk.Y.Cmp(priv.PublicKey.Y) != 0 {
+					t.Fatalf("iteration %d: recovered public key does not match", iter)
+				}
+			}
+		})
 	}
 }
 
@@ -902,8 +912,21 @@ func signAssertionForTest(t *testing.T, priv *ecdsa.PrivateKey, tag string) (aut
 	t.Helper()
 	authData = []byte("authenticatorData-" + tag)
 	clientDataJSON = []byte(`{"type":"webauthn.get","challenge":"` + tag + `"}`)
-	hash := sha256.Sum256(signedBytes(authData, clientDataJSON))
-	r, s, err := ecdsa.Sign(rand.Reader, priv, hash[:])
+	var hash []byte
+	switch priv.Curve {
+	case elliptic.P256():
+		h := sha256.Sum256(signedBytes(authData, clientDataJSON))
+		hash = h[:]
+	case elliptic.P384():
+		h := sha512.Sum384(signedBytes(authData, clientDataJSON))
+		hash = h[:]
+	case elliptic.P521():
+		h := sha512.Sum512(signedBytes(authData, clientDataJSON))
+		hash = h[:]
+	default:
+		t.Fatalf("unsupported test curve %v", priv.Curve)
+	}
+	r, s, err := ecdsa.Sign(rand.Reader, priv, hash)
 	if err != nil {
 		t.Fatalf("Sign: %v", err)
 	}
@@ -913,38 +936,56 @@ func signAssertionForTest(t *testing.T, priv *ecdsa.PrivateKey, tag string) (aut
 	return authData, clientDataJSON, sig
 }
 
-func TestRecoverPublicKeyRejectsOutOfRangeSignature(t *testing.T) {
-	curve := elliptic.P256()
-	p := curve.Params().P
-	n := curve.Params().N
-
-	priv, err := ecdsa.GenerateKey(curve, rand.Reader)
+func TestRecoverPublicKeyRejectsP521(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
 	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
+		t.Fatalf("GenerateKey(P521): %v", err)
 	}
-	ad, cd, good := signAssertionForTest(t, priv, "good")
+	ad1, cd1, sig1 := signAssertionForTest(t, priv, "1")
+	ad2, cd2, sig2 := signAssertionForTest(t, priv, "2")
+	if _, err := RecoverPublicKey(ad1, cd1, sig1, ad2, cd2, sig2); !errors.Is(err, ErrUnsupportedCurve) {
+		t.Errorf("RecoverPublicKey(P-521) error = %v, want %v", err, ErrUnsupportedCurve)
+	}
+}
 
-	for _, tc := range []struct {
-		name string
-		r, s *big.Int
-	}{
-		{"negative r", big.NewInt(-5), big.NewInt(7)},
-		{"negative s", big.NewInt(7), big.NewInt(-5)},
-		{"zero r", big.NewInt(0), big.NewInt(7)},
-		{"zero s", big.NewInt(7), big.NewInt(0)},
-		{"r >= n", new(big.Int).Add(n, big.NewInt(1)), big.NewInt(7)},
-		{"s >= n", big.NewInt(7), new(big.Int).Add(n, big.NewInt(1))},
-		{"r > p", new(big.Int).Add(p, big.NewInt(12345)), big.NewInt(7)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			bad, err := asn1.Marshal(struct{ R, S *big.Int }{tc.r, tc.s})
+func TestRecoverPublicKeyRejectsOutOfRangeSignature(t *testing.T) {
+	for _, curve := range []elliptic.Curve{elliptic.P256(), elliptic.P384()} {
+		t.Run(curve.Params().Name, func(t *testing.T) {
+			p := curve.Params().P
+			n := curve.Params().N
+
+			priv, err := ecdsa.GenerateKey(curve, rand.Reader)
 			if err != nil {
-				t.Fatalf("asn1.Marshal: %v", err)
+				t.Fatalf("GenerateKey: %v", err)
 			}
-			for _, args := range [][2][]byte{{bad, good}, {good, bad}, {bad, bad}} {
-				if _, err := RecoverPublicKey(ad, cd, args[0], ad, cd, args[1]); err == nil {
-					t.Errorf("RecoverPublicKey(%v) = nil error, want error", tc.name)
-				}
+			ad1, cd1, good1 := signAssertionForTest(t, priv, "good-1")
+			ad2, cd2, good2 := signAssertionForTest(t, priv, "good-2")
+
+			for _, tc := range []struct {
+				name string
+				r, s *big.Int
+			}{
+				{"negative r", big.NewInt(-5), big.NewInt(7)},
+				{"negative s", big.NewInt(7), big.NewInt(-5)},
+				{"zero r", big.NewInt(0), big.NewInt(7)},
+				{"zero s", big.NewInt(7), big.NewInt(0)},
+				{"r == n", new(big.Int).Set(n), big.NewInt(7)},
+				{"s == n", big.NewInt(7), new(big.Int).Set(n)},
+				{"r > n", new(big.Int).Add(n, big.NewInt(1)), big.NewInt(7)},
+				{"s > n", big.NewInt(7), new(big.Int).Add(n, big.NewInt(1))},
+				{"r > p", new(big.Int).Add(p, big.NewInt(12345)), big.NewInt(7)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					bad, err := asn1.Marshal(struct{ R, S *big.Int }{tc.r, tc.s})
+					if err != nil {
+						t.Fatalf("asn1.Marshal: %v", err)
+					}
+					for _, args := range [][2][]byte{{bad, good2}, {good1, bad}, {bad, bad}} {
+						if _, err := RecoverPublicKey(ad1, cd1, args[0], ad2, cd2, args[1]); err == nil {
+							t.Errorf("RecoverPublicKey(%v) = nil error, want error", tc.name)
+						}
+					}
+				})
 			}
 		})
 	}
@@ -999,7 +1040,17 @@ func TestRecoverPublicKeyRejectsMismatchedKeysAndTamperedData(t *testing.T) {
 		t.Error("RecoverPublicKey with identical assertions = nil error, want error")
 	}
 
-	// Crafted signature r = (eG)_x, s = 1 where recoverCandidatesP256 yields
+	// Mixed P-256 and P-384 assertions must fail.
+	priv384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(P384): %v", err)
+	}
+	ad384, cd384, sig384 := signAssertionForTest(t, priv384, "p384")
+	if _, err := RecoverPublicKey(ad1, cd1, sig1, ad384, cd384, sig384); err == nil {
+		t.Error("RecoverPublicKey with mixed P-256/P-384 assertions = nil error, want error")
+	}
+
+	// Crafted signature r = (eG)_x, s = 1 where recoverCandidates yields
 	// only 1 candidate must still be rejected when passed twice.
 	curve := elliptic.P256()
 	n := curve.Params().N

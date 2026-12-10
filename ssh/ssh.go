@@ -32,6 +32,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
@@ -47,14 +48,108 @@ import (
 )
 
 const (
-	// KeyType is the OpenSSH public key identifier for ECDSA P-256 security keys.
-	KeyType = gossh.KeyAlgoSKECDSA256
-	// CertType is the OpenSSH certificate identifier for ECDSA P-256 security keys.
-	CertType = gossh.CertAlgoSKECDSA256v01
-	// SignatureFormat is the OpenSSH signature format identifier for browser
+	// KeyTypeP256 is the OpenSSH public key identifier for ECDSA P-256 security keys.
+	KeyTypeP256 = gossh.KeyAlgoSKECDSA256
+	// CertTypeP256 is the OpenSSH certificate identifier for ECDSA P-256 security keys.
+	CertTypeP256 = gossh.CertAlgoSKECDSA256v01
+	// SignatureFormatP256 is the OpenSSH signature format identifier for browser
 	// WebAuthn assertions with an ECDSA P-256 security key.
-	SignatureFormat = "webauthn-sk-ecdsa-sha2-nistp256@openssh.com"
+	SignatureFormatP256 = "webauthn-sk-ecdsa-sha2-nistp256@openssh.com"
+	// CertSignatureFormatP256 is the OpenSSH certificate signature format
+	// identifier for browser WebAuthn assertions with an ECDSA P-256 security key.
+	CertSignatureFormatP256 = "webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"
+
+	// KeyTypeP384 is the OpenSSH public key identifier for ECDSA P-384 security keys
+	// (supported in OpenSSH 10.7+; not yet supported by golang.org/x/crypto/ssh
+	// ParseAuthorizedKey or Certificate).
+	KeyTypeP384 = "sk-ecdsa-sha2-nistp384@openssh.com"
+	// CertTypeP384 is the OpenSSH certificate identifier for ECDSA P-384 security keys
+	// (supported in OpenSSH 10.7+; not yet supported by golang.org/x/crypto/ssh
+	// Certificate).
+	CertTypeP384 = "sk-ecdsa-sha2-nistp384-cert-v01@openssh.com"
+	// SignatureFormatP384 is the OpenSSH signature format identifier for browser
+	// WebAuthn assertions with an ECDSA P-384 security key.
+	SignatureFormatP384 = "webauthn-sk-ecdsa-sha2-nistp384@openssh.com"
+	// CertSignatureFormatP384 is the OpenSSH certificate signature format
+	// identifier for browser WebAuthn assertions with an ECDSA P-384 security key.
+	CertSignatureFormatP384 = "webauthn-sk-ecdsa-sha2-nistp384-cert-v01@openssh.com"
 )
+
+type curveInfo struct {
+	curve               elliptic.Curve
+	ecdhCurve           ecdh.Curve
+	coordLen            int
+	nistID              string
+	keyType             string
+	certType            string
+	signatureFormat     string
+	certSignatureFormat string
+	coseAlg             int
+	sum                 func([]byte) []byte
+}
+
+var (
+	p256Info = &curveInfo{
+		curve:               elliptic.P256(),
+		ecdhCurve:           ecdh.P256(),
+		coordLen:            32,
+		nistID:              "nistp256",
+		keyType:             KeyTypeP256,
+		certType:            CertTypeP256,
+		signatureFormat:     SignatureFormatP256,
+		certSignatureFormat: CertSignatureFormatP256,
+		coseAlg:             webauthn.AlgES256,
+		sum: func(b []byte) []byte {
+			h := sha256.Sum256(b)
+			return h[:]
+		},
+	}
+	p384Info = &curveInfo{
+		curve:               elliptic.P384(),
+		ecdhCurve:           ecdh.P384(),
+		coordLen:            48,
+		nistID:              "nistp384",
+		keyType:             KeyTypeP384,
+		certType:            CertTypeP384,
+		signatureFormat:     SignatureFormatP384,
+		certSignatureFormat: CertSignatureFormatP384,
+		coseAlg:             webauthn.AlgES384,
+		sum: func(b []byte) []byte {
+			h := sha512.Sum384(b)
+			return h[:]
+		},
+	}
+)
+
+func curveInfoForCurve(c elliptic.Curve) (*curveInfo, bool) {
+	switch c {
+	case elliptic.P256():
+		return p256Info, true
+	case elliptic.P384():
+		return p384Info, true
+	default:
+		return nil, false
+	}
+}
+
+// curveInfo returns the curveInfo for k's public key.
+func (k *Key) curveInfo() (*curveInfo, bool) {
+	if k == nil || k.pubKey == nil {
+		return nil, false
+	}
+	return curveInfoForCurve(k.pubKey.Curve)
+}
+
+func curveInfoForKeyType(keyType string) (*curveInfo, bool) {
+	switch keyType {
+	case KeyTypeP256, SignatureFormatP256:
+		return p256Info, true
+	case KeyTypeP384, SignatureFormatP384:
+		return p384Info, true
+	default:
+		return nil, false
+	}
+}
 
 const (
 	// minIter is the minimum number of PBKDF2 iterations accepted when
@@ -80,51 +175,56 @@ func isPrintableASCII(s string) bool {
 	return true
 }
 
-func marshalP256Point(pub *ecdsa.PublicKey) []byte {
-	out := make([]byte, 65)
+func marshalECPoint(info *curveInfo, pub *ecdsa.PublicKey) []byte {
+	out := make([]byte, 1+2*info.coordLen)
 	out[0] = 0x04
-	pub.X.FillBytes(out[1:33])
-	pub.Y.FillBytes(out[33:65])
+	pub.X.FillBytes(out[1 : 1+info.coordLen])
+	pub.Y.FillBytes(out[1+info.coordLen:])
 	return out
 }
 
-func unmarshalP256Point(b []byte) (*ecdsa.PublicKey, error) {
-	if len(b) != 65 || b[0] != 0x04 {
+func unmarshalECPoint(info *curveInfo, b []byte) (*ecdsa.PublicKey, error) {
+	if len(b) != 1+2*info.coordLen || b[0] != 0x04 {
 		return nil, errors.New("invalid public key")
 	}
-	if _, err := ecdh.P256().NewPublicKey(b); err != nil {
+	if _, err := info.ecdhCurve.NewPublicKey(b); err != nil {
 		return nil, errors.New("invalid public key")
 	}
 	return &ecdsa.PublicKey{
-		Curve: elliptic.P256(),
-		X:     new(big.Int).SetBytes(b[1:33]),
-		Y:     new(big.Int).SetBytes(b[33:65]),
+		Curve: info.curve,
+		X:     new(big.Int).SetBytes(b[1 : 1+info.coordLen]),
+		Y:     new(big.Int).SetBytes(b[1+info.coordLen:]),
 	}, nil
 }
 
-// Key represents an OpenSSH ECDSA P-256 WebAuthn security key.
+// Key represents an OpenSSH ECDSA P-256 or P-384 WebAuthn security key.
 type Key struct {
-	typ    string
 	id     []byte
 	pubKey *ecdsa.PublicKey
 	rpID   []byte
 }
 
-// NewKey constructs a Key from a credential ID, P-256 public key, and Relying
-// Party ID (application string).
+// NewKey constructs a Key from a credential ID, P-256 or P-384 public key, and
+// Relying Party ID (application string).
 func NewKey(id []byte, pubKey *ecdsa.PublicKey, rpID []byte) (*Key, error) {
-	if pubKey == nil || pubKey.Curve != elliptic.P256() ||
-		pubKey.X == nil || pubKey.Y == nil ||
-		pubKey.X.Sign() < 0 || pubKey.Y.Sign() < 0 ||
-		pubKey.X.BitLen() > 256 || pubKey.Y.BitLen() > 256 {
-		return nil, errors.New("invalid P-256 public key")
+	if pubKey == nil {
+		return nil, errors.New("invalid ECDSA public key")
 	}
-	cleanPub, err := unmarshalP256Point(marshalP256Point(pubKey))
+	info, ok := curveInfoForCurve(pubKey.Curve)
+	if !ok {
+		return nil, errors.New("unsupported ECDSA curve")
+	}
+	maxBits := info.coordLen * 8
+	if pubKey.X == nil || pubKey.Y == nil ||
+		pubKey.X.Sign() < 0 || pubKey.Y.Sign() < 0 ||
+		pubKey.X.BitLen() > maxBits || pubKey.Y.BitLen() > maxBits {
+		return nil, fmt.Errorf("invalid %s public key", info.nistID)
+	}
+	cleanPub, err := unmarshalECPoint(info, marshalECPoint(info, pubKey))
 	if err != nil {
 		return nil, err
 	}
 	return &Key{
-		typ:    KeyType,
 		id:     bytes.Clone(id),
 		pubKey: cleanPub,
 		rpID:   bytes.Clone(rpID),
@@ -133,11 +233,17 @@ func NewKey(id []byte, pubKey *ecdsa.PublicKey, rpID []byte) (*Key, error) {
 
 // ID returns the credential ID associated with the key.
 func (k *Key) ID() []byte {
+	if k == nil {
+		return nil
+	}
 	return bytes.Clone(k.id)
 }
 
 // RPID returns the Relying Party ID (OpenSSH application string) of the key.
 func (k *Key) RPID() []byte {
+	if k == nil {
+		return nil
+	}
 	return bytes.Clone(k.rpID)
 }
 
@@ -225,8 +331,9 @@ func Unmarshal(priv []byte, name string, rp func(string) (string, error)) (*Key,
 	return key, nil
 }
 
-// UnmarshalPublic parses an OpenSSH wire-encoded sk-ecdsa-sha2-nistp256@openssh.com
-// (or legacy webauthn-sk-ecdsa-sha2-nistp256@openssh.com) public key blob.
+// UnmarshalPublic parses an OpenSSH wire-encoded ECDSA P-256 or P-384 security
+// key public key blob (sk-ecdsa-sha2-nistp256@openssh.com,
+// sk-ecdsa-sha2-nistp384@openssh.com, or their legacy webauthn-sk-ecdsa-* names).
 func UnmarshalPublic(pub []byte) (*Key, error) {
 	var data struct {
 		Name        string
@@ -237,15 +344,18 @@ func UnmarshalPublic(pub []byte) (*Key, error) {
 	if err := gossh.Unmarshal(pub, &data); err != nil {
 		return nil, fmt.Errorf("Unmarshal: %w", err)
 	}
-	if (data.Name != KeyType && data.Name != SignatureFormat) || data.ID != "nistp256" {
+	info, ok := curveInfoForKeyType(data.Name)
+	if !ok {
 		return nil, fmt.Errorf("unexpected key type %q", data.Name)
 	}
-	pubKey, err := unmarshalP256Point(data.Key)
+	if data.ID != info.nistID {
+		return nil, fmt.Errorf("unexpected curve %q for key type %q", data.ID, data.Name)
+	}
+	pubKey, err := unmarshalECPoint(info, data.Key)
 	if err != nil {
 		return nil, err
 	}
 	return &Key{
-		typ:    KeyType,
 		rpID:   []byte(data.Application),
 		pubKey: pubKey,
 	}, nil
@@ -257,6 +367,15 @@ func UnmarshalPublic(pub []byte) (*Key, error) {
 // passphrase and produces a WEBAUTHN ENCRYPTED KEY block.
 func (k *Key) MarshalPrivate(passphrase string) (*pem.Block, error) {
 	pubBytes := k.Marshal()
+	if len(pubBytes) == 0 {
+		return nil, errors.New("ssh: invalid key")
+	}
+	return k.marshalPrivate(pubBytes, passphrase)
+}
+
+// marshalPrivate implements MarshalPrivate with pubBytes as the encoded
+// public key.
+func (k *Key) marshalPrivate(pubBytes []byte, passphrase string) (*pem.Block, error) {
 	if passphrase == "" {
 		buf := cryptobyte.NewBuilder([]byte{2})
 		buf.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
@@ -313,32 +432,64 @@ func (k *Key) MarshalPrivate(passphrase string) (*pem.Block, error) {
 }
 
 // Type returns the OpenSSH public key algorithm identifier
-// ("sk-ecdsa-sha2-nistp256@openssh.com").
+// ("sk-ecdsa-sha2-nistp256@openssh.com" or "sk-ecdsa-sha2-nistp384@openssh.com").
 func (k *Key) Type() string {
-	return k.typ
+	info, ok := k.curveInfo()
+	if !ok {
+		return ""
+	}
+	return info.keyType
+}
+
+// SignatureFormat returns the OpenSSH WebAuthn signature format identifier
+// corresponding to k ("webauthn-sk-ecdsa-sha2-nistp256@openssh.com" or
+// "webauthn-sk-ecdsa-sha2-nistp384@openssh.com").
+func (k *Key) SignatureFormat() string {
+	info, ok := k.curveInfo()
+	if !ok {
+		return ""
+	}
+	return info.signatureFormat
 }
 
 // Marshal serializes the public key in OpenSSH wire format.
 func (k *Key) Marshal() []byte {
+	return k.marshalPublic(k.Type())
+}
+
+// marshalPublic serializes the public key in OpenSSH wire format with keyType
+// as the key type name.
+func (k *Key) marshalPublic(keyType string) []byte {
+	info, ok := k.curveInfo()
+	if !ok {
+		return nil
+	}
 	w := struct {
 		Name        string
 		ID          string
 		Key         []byte
 		Application string
 	}{
-		k.Type(),
-		"nistp256",
-		marshalP256Point(k.pubKey),
+		keyType,
+		info.nistID,
+		marshalECPoint(info, k.pubKey),
 		string(k.rpID),
 	}
 	return gossh.Marshal(&w)
 }
 
-// Verify verifies an OpenSSH signature in either sk-ecdsa-sha2-nistp256@openssh.com
-// or webauthn-sk-ecdsa-sha2-nistp256@openssh.com format per OpenSSH PROTOCOL.u2f.
+// Verify verifies an OpenSSH signature in hardware security key format
+// (sk-ecdsa-sha2-nistp{256,384}@openssh.com) or browser WebAuthn format
+// (webauthn-sk-ecdsa-sha2-nistp{256,384}@openssh.com and
+// webauthn-sk-ecdsa-sha2-nistp{256,384}-cert-v01@openssh.com) per OpenSSH
+// PROTOCOL.u2f.
 func (k *Key) Verify(data []byte, sig *gossh.Signature) error {
 	if k == nil || k.pubKey == nil || sig == nil {
 		return errors.New("ssh: nil key or signature")
+	}
+	info, ok := k.curveInfo()
+	if !ok {
+		return errors.New("ssh: unsupported key curve")
 	}
 	var ecSig struct {
 		R, S *big.Int
@@ -356,7 +507,7 @@ func (k *Key) Verify(data []byte, sig *gossh.Signature) error {
 	signed.AddBytes(appHash[:])
 
 	switch sig.Format {
-	case KeyType:
+	case info.keyType:
 		var extra struct {
 			Flags   byte
 			Counter uint32
@@ -372,7 +523,7 @@ func (k *Key) Verify(data []byte, sig *gossh.Signature) error {
 		signed.AddUint32(extra.Counter)
 		signed.AddBytes(dataHash[:])
 
-	case SignatureFormat:
+	case info.signatureFormat, info.certSignatureFormat:
 		var extra struct {
 			Flags      byte
 			Counter    uint32
@@ -419,8 +570,8 @@ func (k *Key) Verify(data []byte, sig *gossh.Signature) error {
 	if err != nil {
 		return err
 	}
-	hash := sha256.Sum256(msg)
-	if !ecdsa.Verify(k.pubKey, hash[:], ecSig.R, ecSig.S) {
+	hash := info.sum(msg)
+	if !ecdsa.Verify(k.pubKey, hash, ecSig.R, ecSig.S) {
 		return errors.New("ssh: signature did not verify")
 	}
 	return nil

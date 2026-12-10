@@ -36,7 +36,7 @@ import (
 )
 
 func ExampleCreate() {
-	key, err := ssh.Create("my-key", true)
+	key, err := ssh.Create("my-key", true, ssh.KeyTypeP384, ssh.KeyTypeP256)
 	if err != nil {
 		log.Fatal(err)
 	}

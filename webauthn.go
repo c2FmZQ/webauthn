@@ -90,6 +90,13 @@ const (
 // ErrTooShort indicates that the message is too short and cannot be decoded.
 var ErrTooShort = errors.New("too short")
 
+// ErrUnsupportedCurve indicates that a signature passed to RecoverPublicKey
+// cannot have been produced by an ECDSA P-256 or P-384 key.
+var ErrUnsupportedCurve = errors.New("unsupported ECDSA curve")
+
+// errNoMatch indicates that no public key is consistent with both assertions.
+var errNoMatch = errors.New("no matching public key found from assertions")
+
 // Bytes is a byte slice that marshals to JSON as an unpadded base64url string
 // per W3C WebAuthn Level 3, and unmarshals from either an unpadded base64url
 // string or a JSON array of byte integers ([1, 2, 3]) for backward
@@ -1614,15 +1621,14 @@ func VerifySignature(coseKey, authData, clientDataJSON, signature []byte) error 
 	return verifySignatureWithPublicKey(pubKey, alg, signed, signature)
 }
 
-// recoverCandidatesP256 returns every ECDSA public key that could have produced
-// the signature (r, s) over hash. There are up to four, and a second signature
-// over a different hash is needed to tell them apart.
+// recoverCandidates returns every ECDSA public key on curve that could have
+// produced the signature (r, s) over hash. There are up to four, and a second
+// signature over a different hash is needed to tell them apart.
 //
-// The implementation is specific to P-256: it relies on the curve equation
-// having a == -3, and on p ≡ 3 (mod 4) so that a square root modulo p can be
-// computed as ySq^((p+1)/4).
-func recoverCandidatesP256(hash []byte, r, s *big.Int) []*ecdsa.PublicKey {
-	curve := elliptic.P256()
+// The implementation requires curve to have a == -3 and p ≡ 3 (mod 4) (true
+// for NIST P-256 and P-384) so that a square root modulo p can be computed as
+// ySq^((p+1)/4).
+func recoverCandidates(curve elliptic.Curve, hash []byte, r, s *big.Int) []*ecdsa.PublicKey {
 	params := curve.Params()
 	p := params.P
 	n := params.N
@@ -1631,7 +1637,7 @@ func recoverCandidatesP256(hash []byte, r, s *big.Int) []*ecdsa.PublicKey {
 	// crypto/elliptic panics (rather than returning an error) when handed a
 	// point that is not on the curve. Callers validate these too; this guard
 	// keeps the panic unreachable if a new caller forgets.
-	if r.Sign() <= 0 || r.Cmp(n) >= 0 || s.Sign() <= 0 || s.Cmp(n) >= 0 {
+	if r == nil || s == nil || r.Sign() <= 0 || r.Cmp(n) >= 0 || s.Sign() <= 0 || s.Cmp(n) >= 0 {
 		return nil
 	}
 
@@ -1698,48 +1704,39 @@ func recoverCandidatesP256(hash []byte, r, s *big.Int) []*ecdsa.PublicKey {
 	return res
 }
 
-// RecoverPublicKey recovers the ECDSA P-256 public key from two WebAuthn
-// assertions using different challenges. Two assertions are required to
-// uniquely identify the public key among the mathematically possible ECDSA
-// recovery candidates.
-func RecoverPublicKey(authData1, clientDataJSON1, sig1Bytes, authData2, clientDataJSON2, sig2Bytes []byte) (*ecdsa.PublicKey, error) {
-	curve := elliptic.P256()
+// recoveryAssertion holds one parsed WebAuthn assertion for RecoverPublicKey.
+type recoveryAssertion struct {
+	signed []byte   // authenticatorData || SHA-256(clientDataJSON)
+	der    []byte   // DER-encoded ECDSA signature
+	r, s   *big.Int // decoded signature values
+}
+
+// recoveryCurves lists the curves RecoverPublicKey tries, with the hash
+// WebAuthn uses for each (ES256 and ES384).
+var recoveryCurves = []struct {
+	curve elliptic.Curve
+	sum   func([]byte) []byte
+}{
+	{elliptic.P256(), func(b []byte) []byte { h := sha256.Sum256(b); return h[:] }},
+	{elliptic.P384(), func(b []byte) []byte { h := sha512.Sum384(b); return h[:] }},
+}
+
+// recoverPublicKeyForCurve recovers the unique public key on curve that
+// produced both assertions, where sum is the signature hash for that curve. It
+// returns errNoMatch when no key on curve is consistent with both.
+func recoverPublicKeyForCurve(curve elliptic.Curve, sum func([]byte) []byte, a1, a2 *recoveryAssertion) (*ecdsa.PublicKey, error) {
 	n := curve.Params().N
+	if a1.r.Cmp(n) >= 0 || a1.s.Cmp(n) >= 0 || a2.r.Cmp(n) >= 0 || a2.s.Cmp(n) >= 0 {
+		return nil, errNoMatch
+	}
+	hash1, hash2 := sum(a1.signed), sum(a2.signed)
 
-	var sig1, sig2 struct {
-		R, S *big.Int
-	}
-	rest1, err := asn1.Unmarshal(sig1Bytes, &sig1)
-	if err != nil {
-		return nil, fmt.Errorf("sig1: %w", err)
-	}
-	if len(rest1) != 0 {
-		return nil, errors.New("sig1: unexpected trailing bytes")
-	}
-	rest2, err := asn1.Unmarshal(sig2Bytes, &sig2)
-	if err != nil {
-		return nil, fmt.Errorf("sig2: %w", err)
-	}
-	if len(rest2) != 0 {
-		return nil, errors.New("sig2: unexpected trailing bytes")
-	}
-	// asn1.Unmarshal accepts negative integers and values larger than the group
-	// order. Both are out of range for ECDSA and would panic inside
-	// crypto/elliptic, so reject them here with a usable error message.
-	for i, sig := range []struct{ R, S *big.Int }{sig1, sig2} {
-		if sig.R == nil || sig.S == nil || sig.R.Sign() <= 0 || sig.R.Cmp(n) >= 0 || sig.S.Sign() <= 0 || sig.S.Cmp(n) >= 0 {
-			return nil, fmt.Errorf("sig%d: signature value out of range", i+1)
-		}
-	}
+	cands1 := recoverCandidates(curve, hash1, a1.r, a1.s)
+	cands2 := recoverCandidates(curve, hash2, a2.r, a2.s)
 
-	hash1 := sha256.Sum256(signedBytes(authData1, clientDataJSON1))
-	hash2 := sha256.Sum256(signedBytes(authData2, clientDataJSON2))
-	if hash1 == hash2 || (sig1.R.Cmp(sig2.R) == 0 && sig1.S.Cmp(sig2.S) == 0) {
-		return nil, errors.New("assertions must be distinct")
-	}
-
-	cands1 := recoverCandidatesP256(hash1[:], sig1.R, sig1.S)
-	cands2 := recoverCandidatesP256(hash2[:], sig2.R, sig2.S)
+	coordLen := (curve.Params().BitSize + 7) / 8
+	keyBuf := make([]byte, 1+2*coordLen)
+	keyBuf[0] = 0x04
 
 	seen := make(map[string]bool)
 	var matches []*ecdsa.PublicKey
@@ -1748,11 +1745,9 @@ func RecoverPublicKey(authData1, clientDataJSON1, sig1Bytes, authData2, clientDa
 			if c1.X.Cmp(c2.X) != 0 || c1.Y.Cmp(c2.Y) != 0 {
 				continue
 			}
-			var key [65]byte
-			key[0] = 0x04
-			c1.X.FillBytes(key[1:33])
-			c1.Y.FillBytes(key[33:65])
-			k := string(key[:])
+			c1.X.FillBytes(keyBuf[1 : 1+coordLen])
+			c1.Y.FillBytes(keyBuf[1+coordLen:])
+			k := string(keyBuf)
 			if seen[k] {
 				continue
 			}
@@ -1762,14 +1757,63 @@ func RecoverPublicKey(authData1, clientDataJSON1, sig1Bytes, authData2, clientDa
 	}
 
 	if len(matches) == 0 {
-		return nil, errors.New("no matching public key found from assertions")
+		return nil, errNoMatch
 	}
 	if len(matches) > 1 {
 		return nil, fmt.Errorf("multiple matching public keys found (%d)", len(matches))
 	}
 	pk := matches[0]
-	if !verifyECDSADER(pk, hash1[:], sig1Bytes) || !verifyECDSADER(pk, hash2[:], sig2Bytes) {
+	if !verifyECDSADER(pk, hash1, a1.der) || !verifyECDSADER(pk, hash2, a2.der) {
 		return nil, errors.New("recovered public key failed signature verification")
 	}
 	return pk, nil
+}
+
+// RecoverPublicKey recovers the ECDSA P-256 or P-384 public key from two
+// WebAuthn assertions using different challenges. Two assertions are required
+// to uniquely identify the public key among the mathematically possible ECDSA
+// recovery candidates. The returned error wraps ErrUnsupportedCurve when a
+// signature value is too large for either curve, e.g. from an ES512 key.
+func RecoverPublicKey(authData1, clientDataJSON1, sig1Bytes, authData2, clientDataJSON2, sig2Bytes []byte) (*ecdsa.PublicKey, error) {
+	assertions := [2]*recoveryAssertion{
+		{signed: signedBytes(authData1, clientDataJSON1), der: sig1Bytes},
+		{signed: signedBytes(authData2, clientDataJSON2), der: sig2Bytes},
+	}
+	// The largest group order among recoveryCurves (P-384).
+	maxN := elliptic.P384().Params().N
+	for i, a := range assertions {
+		var sig struct {
+			R, S *big.Int
+		}
+		rest, err := asn1.Unmarshal(a.der, &sig)
+		if err != nil {
+			return nil, fmt.Errorf("sig%d: %w", i+1, err)
+		}
+		if len(rest) != 0 {
+			return nil, fmt.Errorf("sig%d: unexpected trailing bytes", i+1)
+		}
+		// asn1.Unmarshal accepts negative integers and values larger than the
+		// group order. Both are out of range for ECDSA and would panic inside
+		// crypto/elliptic, so reject them here with a usable error message.
+		if sig.R == nil || sig.S == nil || sig.R.Sign() <= 0 || sig.S.Sign() <= 0 {
+			return nil, fmt.Errorf("sig%d: signature value out of range", i+1)
+		}
+		if sig.R.Cmp(maxN) >= 0 || sig.S.Cmp(maxN) >= 0 {
+			return nil, fmt.Errorf("sig%d: signature value out of range: %w", i+1, ErrUnsupportedCurve)
+		}
+		a.r, a.s = sig.R, sig.S
+	}
+	a1, a2 := assertions[0], assertions[1]
+	if bytes.Equal(a1.signed, a2.signed) || (a1.r.Cmp(a2.r) == 0 && a1.s.Cmp(a2.s) == 0) {
+		return nil, errors.New("assertions must be distinct")
+	}
+
+	for _, c := range recoveryCurves {
+		pk, err := recoverPublicKeyForCurve(c.curve, c.sum, a1, a2)
+		if errors.Is(err, errNoMatch) {
+			continue
+		}
+		return pk, err
+	}
+	return nil, errNoMatch
 }
