@@ -220,7 +220,7 @@ func Example_authentication() {
 			return nil, err
 		}
 		sshSig := gossh.Signature{
-			Format: ssh.SignatureFormat,
+			Format: clientKey.SignatureFormat(),
 			Blob:   gossh.Marshal(ecSig),
 			Rest: gossh.Marshal(struct {
 				Flags      byte

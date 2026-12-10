@@ -28,7 +28,6 @@ package ssh
 import (
 	"bytes"
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/asn1"
@@ -36,6 +35,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"slices"
 	"strings"
 
 	gossh "golang.org/x/crypto/ssh"
@@ -43,9 +43,46 @@ import (
 	"github.com/c2FmZQ/webauthn"
 )
 
-// Create registers a new ECDSA P-256 SSH security key credential via the
-// browser's WebAuthn API (navigator.credentials.create).
-func Create(name string, resident bool) (*Key, error) {
+// Create registers a new ECDSA SSH security key credential via the browser's
+// WebAuthn API (navigator.credentials.create). keyTypes specifies the desired
+// SSH key types in order of preference (KeyTypeP256 and/or KeyTypeP384;
+// SignatureFormatP256 and SignatureFormatP384 are also accepted). If no
+// keyTypes are provided, KeyTypeP256 is requested.
+//
+// Only the requested key types are offered to the authenticator. Many
+// authenticators do not support ES384 (P-384); with only KeyTypeP384
+// requested, such an authenticator fails the ceremony rather than falling back
+// to P-256, so include KeyTypeP256 as a later preference to allow the
+// fallback. When KeyTypeP256 is requested, RS256 is also offered to avoid
+// browser console warnings, but an RS256 credential is rejected.
+func Create(name string, resident bool, keyTypes ...string) (*Key, error) {
+	if len(keyTypes) == 0 {
+		keyTypes = []string{KeyTypeP256}
+	}
+	allowedAlgs := make([]int, 0, len(keyTypes))
+	params := make([]webauthn.PubKeyCredParam, 0, len(keyTypes)+1)
+	for _, kt := range keyTypes {
+		info, ok := curveInfoForKeyType(kt)
+		if !ok {
+			return nil, fmt.Errorf("unsupported key type %q", kt)
+		}
+		if slices.Contains(allowedAlgs, info.coseAlg) {
+			continue
+		}
+		allowedAlgs = append(allowedAlgs, info.coseAlg)
+		params = append(params, webauthn.PubKeyCredParam{
+			Type: "public-key",
+			Alg:  info.coseAlg,
+		})
+	}
+	if slices.Contains(allowedAlgs, webauthn.AlgES256) {
+		// Included alongside ES256 to avoid browser console warnings.
+		params = append(params, webauthn.PubKeyCredParam{
+			Type: "public-key",
+			Alg:  webauthn.AlgRS256,
+		})
+	}
+
 	challenge := make([]byte, 32)
 	if _, err := rand.Read(challenge); err != nil {
 		return nil, err
@@ -89,10 +126,7 @@ func Create(name string, resident bool) (*Key, error) {
 			Name:        name,
 			DisplayName: name,
 		},
-		PubKeyCredParams: []webauthn.PubKeyCredParam{
-			{Type: "public-key", Alg: webauthn.AlgES256},
-			{Type: "public-key", Alg: webauthn.AlgRS256}, // Included to avoid browser console warnings
-		},
+		PubKeyCredParams: params,
 		AuthenticatorSelection: webauthn.AuthenticatorSelection{
 			ResidentKey:        residentKey,
 			RequireResidentKey: resident,
@@ -105,27 +139,23 @@ func Create(name string, resident bool) (*Key, error) {
 	// The credential is created without an explicit RP ID, which then
 	// defaults to the origin's effective domain.
 	cred, err := webauthn.VerifyAttestation(resp, webauthn.VerifyAttestationOptions{
-		Challenge: challenge,
-		Origin:    webauthn.Origin(),
-		RPID:      rpName,
+		Challenge:         challenge,
+		Origin:            webauthn.Origin(),
+		RPID:              rpName,
+		AllowedAlgorithms: allowedAlgs,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("VerifyAttestation: %w", err)
 	}
 	ecpk, ok := cred.PublicKey.(*ecdsa.PublicKey)
-	if !ok || ecpk.Curve != elliptic.P256() {
+	if !ok {
 		return nil, fmt.Errorf("PublicKey: unexpected public key type %T", cred.PublicKey)
 	}
-	return &Key{
-		typ:    KeyType,
-		id:     cred.ID,
-		pubKey: ecpk,
-		rpID:   []byte(rpName),
-	}, nil
+	return NewKey(cred.ID, ecpk, []byte(rpName))
 }
 
 // Discover discovers a resident key on an authenticator by performing two
-// assertions to recover and verify the ECDSA P-256 public key.
+// assertions to recover and verify the ECDSA P-256 or P-384 public key.
 // It returns the Key, the username from userHandle (if available), and any error.
 func Discover(promptTouch func(string)) (*Key, string, error) {
 	challenge1 := make([]byte, 32)
@@ -198,13 +228,14 @@ func Discover(promptTouch func(string)) (*Key, string, error) {
 	pk, err := webauthn.RecoverPublicKey(resp1.AuthenticatorData, resp1.ClientDataJSON, resp1.Signature, resp2.AuthenticatorData, resp2.ClientDataJSON, resp2.Signature)
 	if err != nil {
 		// An assertion with an empty allow list can return any discoverable
-		// credential for this origin, including one that isn't an ES256 key.
-		// Those fail while parsing the ECDSA signature, which is worth
+		// credential for this origin, including one that isn't an ES256 or
+		// ES384 key. Those fail while parsing the ECDSA signature (or, for
+		// ES512, with signature values too large for P-384), which is worth
 		// translating into something the user can act on.
 		var structErr asn1.StructuralError
 		var syntaxErr asn1.SyntaxError
-		if errors.As(err, &structErr) || errors.As(err, &syntaxErr) {
-			return nil, "", errors.New("the selected credential is not an ECDSA P-256 key; only ecdsa-sk keys can be discovered")
+		if errors.As(err, &structErr) || errors.As(err, &syntaxErr) || errors.Is(err, webauthn.ErrUnsupportedCurve) {
+			return nil, "", errors.New("the selected credential is not an ECDSA P-256 or P-384 key; only ecdsa-sk keys can be discovered")
 		}
 		return nil, "", fmt.Errorf("RecoverPublicKey: %w", err)
 	}
@@ -216,20 +247,24 @@ func Discover(promptTouch func(string)) (*Key, string, error) {
 		userName = cand
 	}
 
-	key := &Key{
-		typ:    KeyType,
-		id:     resp1.RawID,
-		pubKey: pk,
-		rpID:   rpID,
+	key, err := NewKey(resp1.RawID, pk, rpID)
+	if err != nil {
+		return nil, "", err
 	}
 	return key, userName, nil
 }
 
-// Sign produces an OpenSSH webauthn-sk-ecdsa-sha2-nistp256@openssh.com
-// signature over data using the browser's WebAuthn API (navigator.credentials.get).
+// Sign produces an OpenSSH WebAuthn signature
+// (webauthn-sk-ecdsa-sha2-nistp256@openssh.com or
+// webauthn-sk-ecdsa-sha2-nistp384@openssh.com) over data using the browser's
+// WebAuthn API (navigator.credentials.get).
 func (k *Key) Sign(_ io.Reader, data []byte) (*gossh.Signature, error) {
 	if k == nil || k.pubKey == nil {
 		return nil, errors.New("ssh: nil key")
+	}
+	info, ok := k.curveInfo()
+	if !ok {
+		return nil, errors.New("ssh: unsupported key curve")
 	}
 	opts := &webauthn.AssertionOptions{
 		Challenge:        data,
@@ -281,7 +316,7 @@ func (k *Key) Sign(_ io.Reader, data []byte) (*gossh.Signature, error) {
 	}
 
 	sshSig := &gossh.Signature{
-		Format: SignatureFormat,
+		Format: info.signatureFormat,
 		Blob:   gossh.Marshal(sig),
 		Rest: gossh.Marshal(struct {
 			Flags      byte
