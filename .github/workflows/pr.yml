@@ -36,9 +36,11 @@ jobs:
       run: go vet ./...
     - name: Run go vet (WASM)
       run: GOOS=js GOARCH=wasm go vet ./...
+    - name: Run go vet (browser tests)
+      run: cd tests && go vet ./... && GOOS=js GOARCH=wasm go vet ./...
     - name: Run go fmt
       run: |
-        out="$(go fmt ./...; GOOS=js GOARCH=wasm go fmt ./...)"
+        out="$(go fmt ./...; GOOS=js GOARCH=wasm go fmt ./...; cd tests; go fmt ./...; GOOS=js GOARCH=wasm go fmt ./...)"
         if [[ -n "${out}" ]]; then
           echo 'Need to run "go fmt" on:'
           echo "${out}"
@@ -50,5 +52,7 @@ jobs:
       run: go test -race -timeout=5m -failfast ./...
     - name: Run go tests (WASM)
       run: PATH="${PATH}:$(go env GOROOT)/lib/wasm:$(go env GOROOT)/misc/wasm" GOOS=js GOARCH=wasm go test -failfast ./...
+    - name: Run headless browser tests
+      run: ./tests/run-headless-tests.sh
     - name: Run govulncheck
       run: go install golang.org/x/vuln/cmd/govulncheck@latest && govulncheck ./...
