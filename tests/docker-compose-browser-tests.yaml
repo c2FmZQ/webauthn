@@ -1,0 +1,43 @@
+name: webauthn-browser-tests
+
+services:
+  chrome:
+    image: "chromedp/headless-shell:161.0.8219.4"
+    user: "65534:65534"
+    shm_size: "2gb"
+    command: [
+      "--ignore-certificate-errors",
+      "--disable-gpu",
+      "--disable-dev-shm-usage",
+    ]
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: 5s
+      retries: 5
+      start_period: 5s
+    volumes:
+      - type: tmpfs
+        target: /nonexistent
+        tmpfs:
+          size: 10M
+          mode: 0o777
+
+  devtest:
+    hostname: "devtest.local"
+    image: "webauthn-testserver"
+    user: "65534:65534"
+    command: [
+      "--with-chromedp=ws://chrome:9222",
+      "--test.v",
+      "--test.failfast",
+    ]
+    working_dir: "/"
+    volumes:
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 100M
+          mode: 0o1777
+    depends_on:
+      chrome:
+        condition: service_healthy

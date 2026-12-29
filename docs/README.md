@@ -35,3 +35,13 @@ OpenSSH ECDSA P-256 and P-384 security keys (`sk-ecdsa-sha2-nistp256@openssh.com
 - `Key` implementing `golang.org/x/crypto/ssh.PublicKey` (and `ssh.Signer` under `GOOS=js GOARCH=wasm`)
 - `NewKey`, `Unmarshal`, `UnmarshalPublic`, `(*Key).SignatureFormat`, `(*Key).MarshalPrivate`, `(*Key).Verify`
 - `Create`, `Discover`, and `(*Key).Sign` under `GOOS=js GOARCH=wasm`
+
+## Browser tests
+
+The tests in [`tests/browser`](../tests/browser) use the WebAuthn API of a real browser: headless Chrome, with a virtual authenticator. They cover both packages, and run in docker containers:
+
+```bash
+./tests/run-headless-tests.sh
+```
+
+They are in a separate Go module, so that their dependencies are not dependencies of this library.
